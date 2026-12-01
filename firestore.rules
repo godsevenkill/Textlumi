@@ -1,0 +1,205 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isPublicRoom(roomId) {
+      return roomId == 'public-room';
+    }
+
+    function roomExists(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    function roomExistsAfter(roomId) {
+      return existsAfter(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidChatRoom(data) {
+      return data.keys().hasAll([
+          'roomId', 'title', 'maxUsers', 'profanityMode', 'customBannedWords',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId', 'title', 'maxUsers', 'profanityMode', 'customBannedWords',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.roomId) && data.roomId == 'public-room'
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.maxUsers is int && data.maxUsers == 40
+        && data.profanityMode is string && data.profanityMode in ['censor', 'block']
+        && data.customBannedWords is list && data.customBannedWords.size() <= 50
+        && (data.customBannedWords.size() == 0 || (data.customBannedWords[0] is string && data.customBannedWords[0].size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMember(data) {
+      return data.keys().hasAll([
+          'clientId', 'roomId', 'name', 'avatarColor',
+          'isOnline', 'joinedAt', 'lastSeenAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'clientId', 'roomId', 'name', 'avatarColor',
+          'isOnline', 'joinedAt', 'lastSeenAt', 'updatedAt'
+        ])
+        && isValidId(data.clientId)
+        && isValidId(data.roomId) && data.roomId == 'public-room'
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 28
+        && data.avatarColor is string && data.avatarColor.size() >= 4 && data.avatarColor.size() <= 16
+        && data.isOnline is bool
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMessage(data) {
+      return data.keys().hasAll([
+          'roomId', 'type', 'senderId', 'senderName',
+          'content', 'wasFiltered', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId', 'type', 'senderId', 'senderName',
+          'content', 'wasFiltered', 'translatedFrom',
+          'replyToId', 'replyToSenderName', 'replyToPreview', 'createdAt'
+        ])
+        && isValidId(data.roomId) && data.roomId == 'public-room'
+        && data.type is string && data.type in ['chat', 'system']
+        && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 28
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 2000
+        && data.wasFiltered is bool
+        && (!('translatedFrom' in data) || (data.translatedFrom is string && data.translatedFrom.size() <= 24))
+        && (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128))
+        && (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 28))
+        && (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 140))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityEvent(data) {
+      return data.keys().hasAll([
+          'roomId', 'action', 'actorId', 'userName', 'detail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId', 'action', 'actorId', 'userName', 'detail', 'createdAt'
+        ])
+        && isValidId(data.roomId) && data.roomId == 'public-room'
+        && data.action is string && data.action in ['join', 'leave', 'moderation']
+        && isValidId(data.actorId)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 28
+        && data.detail is string && data.detail.size() >= 1 && data.detail.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Connection validation probe document (read-only)
+    match /test/connection {
+      allow get: if request.time != null;
+      allow list, create, update, delete: if false;
+    }
+
+    // Shared Public Chat Room
+    match /rooms/{roomId} {
+      allow get: if isValidId(roomId) && isPublicRoom(roomId);
+      allow list: if false;
+      allow create: if isValidId(roomId)
+        && isPublicRoom(roomId)
+        && isValidChatRoom(incoming())
+        && incoming().roomId == roomId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(roomId)
+        && isPublicRoom(roomId)
+        && isValidChatRoom(incoming())
+        && incoming().roomId == existing().roomId
+        && incoming().maxUsers == existing().maxUsers
+        && incoming().title == existing().title
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['profanityMode', 'customBannedWords', 'updatedAt']);
+      allow delete: if false;
+
+      // Room participants presence subcollection
+      match /members/{memberId} {
+        allow get: if isValidId(roomId) && isValidId(memberId) && isPublicRoom(roomId) && roomExists(roomId);
+        allow list: if resource.data.roomId == roomId && isPublicRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(memberId)
+          && isPublicRoom(roomId)
+          && (roomExists(roomId) || roomExistsAfter(roomId))
+          && isValidRoomMember(incoming())
+          && incoming().clientId == memberId
+          && incoming().roomId == roomId
+          && incoming().joinedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(roomId)
+          && isValidId(memberId)
+          && isPublicRoom(roomId)
+          && isValidRoomMember(incoming())
+          && incoming().clientId == existing().clientId
+          && incoming().roomId == existing().roomId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && incoming().lastSeenAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarColor', 'isOnline', 'lastSeenAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lastSeenAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastSeenAt', 'updatedAt'])
+          );
+        allow delete: if false;
+      }
+
+      // Room messages subcollection
+      match /messages/{messageId} {
+        allow get: if isValidId(roomId) && isValidId(messageId) && isPublicRoom(roomId) && roomExists(roomId);
+        allow list: if resource.data.roomId == roomId && isPublicRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(messageId)
+          && isPublicRoom(roomId)
+          && (roomExists(roomId) || roomExistsAfter(roomId))
+          && isValidRoomMessage(incoming())
+          && incoming().roomId == roomId
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(roomId)
+          && isValidId(messageId)
+          && isPublicRoom(roomId)
+          && roomExists(roomId);
+      }
+
+      // Room join/leave & moderation activity logs
+      match /activities/{activityId} {
+        allow get: if isValidId(roomId) && isValidId(activityId) && isPublicRoom(roomId) && roomExists(roomId);
+        allow list: if resource.data.roomId == roomId && isPublicRoom(roomId);
+        allow create: if isValidId(roomId)
+          && isValidId(activityId)
+          && isPublicRoom(roomId)
+          && (roomExists(roomId) || roomExistsAfter(roomId))
+          && isValidActivityEvent(incoming())
+          && incoming().roomId == roomId
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}

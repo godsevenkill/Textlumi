@@ -1,0 +1,6 @@
+{
+  "name": "ห้องแชททีมเรียลไทม์ (TeamPulse Chat)",
+  "description": "เว็บแชทเรียลไทม์ไม่ต้องล็อกอิน รองรับ 40 คน เพียงตั้งชื่อก็เข้าห้องสนทนาได้ทันที พร้อมระบบกรองคำหยาบ บันทึกประวัติเข้า-ออก และแปลภาษาไทย-นานาชาติ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
